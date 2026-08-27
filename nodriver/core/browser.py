@@ -13,6 +13,7 @@ import logging
 import os
 import pathlib
 import pickle
+import time
 import urllib.parse
 import urllib.request
 import warnings
@@ -54,6 +55,10 @@ class Browser:
     this library, the browser is correctly and fully closed/exited/killed.
 
     """
+
+    # Seconds to wait for a freshly spawned Chrome to expose its CDP endpoint.
+    # Cold launches on slow/loaded hosts can take well over the ~2.75s upstream allowed.
+    CDP_CONNECT_TIMEOUT: float = 20.0
 
     _process: asyncio.subprocess.Process
     _process_pid: int
@@ -425,12 +430,27 @@ class Browser:
         self._http = HTTPApi((self.config.host, self.config.port))
         util.get_registered_instances().add(self)
         await asyncio.sleep(0.25)
-        for _ in range(5):
+        # Upstream polled 5 × 0.5s (~2.75s total). A cold Chrome launch on a loaded
+        # host (e.g. first start after reboot, snap first-run work) routinely takes
+        # 3s+ to expose the CDP endpoint, which made every launch fail while the
+        # spawned Chrome kept running (2026-08-27). Poll for up to
+        # CDP_CONNECT_TIMEOUT seconds instead, but stop early if the process
+        # died so genuine launch failures still surface quickly.
+        connect_deadline = time.monotonic() + self.CDP_CONNECT_TIMEOUT
+        while True:
             try:
                 self.info = ContraDict(await self._http.get("version"), silent=True)
             except (Exception,):
-                if _ == 4:
+                proc = getattr(self, "_process", None)
+                if proc is not None and proc.returncode is not None:
+                    logger.debug(
+                        "browser process exited with code %s before CDP came up",
+                        proc.returncode,
+                    )
+                    break
+                if time.monotonic() >= connect_deadline:
                     logger.debug("could not start", exc_info=True)
+                    break
                 await asyncio.sleep(0.5)
             else:
                 break
