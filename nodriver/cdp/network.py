@@ -2318,21 +2318,31 @@ class ClientSecurityState:
 
     initiator_ip_address_space: IPAddressSpace
 
-    private_network_request_policy: PrivateNetworkRequestPolicy
+    # Chrome 151+ renamed this to ``localNetworkAccessRequestPolicy`` (Local
+    # Network Access replaced Private Network Access). Accept either spelling
+    # and tolerate unknown values so every Network.requestWillBeSentExtraInfo
+    # event doesn't fail to parse (and get logged in full) on newer Chrome.
+    private_network_request_policy: typing.Optional[PrivateNetworkRequestPolicy]
 
     def to_json(self) -> T_JSON_DICT:
         json: T_JSON_DICT = dict()
         json['initiatorIsSecureContext'] = self.initiator_is_secure_context
         json['initiatorIPAddressSpace'] = self.initiator_ip_address_space.to_json()
-        json['privateNetworkRequestPolicy'] = self.private_network_request_policy.to_json()
+        if self.private_network_request_policy is not None:
+            json['privateNetworkRequestPolicy'] = self.private_network_request_policy.to_json()
         return json
 
     @classmethod
     def from_json(cls, json: T_JSON_DICT) -> ClientSecurityState:
+        raw_policy = json.get('privateNetworkRequestPolicy', json.get('localNetworkAccessRequestPolicy'))
+        try:
+            policy = PrivateNetworkRequestPolicy.from_json(raw_policy) if raw_policy is not None else None
+        except ValueError:
+            policy = None
         return cls(
             initiator_is_secure_context=bool(json['initiatorIsSecureContext']),
             initiator_ip_address_space=IPAddressSpace.from_json(json['initiatorIPAddressSpace']),
-            private_network_request_policy=PrivateNetworkRequestPolicy.from_json(json['privateNetworkRequestPolicy']),
+            private_network_request_policy=policy,
         )
 
 

@@ -129,6 +129,24 @@ class Browser:
         self.connection: Connection = None
         logger.debug("Session object initialized: %s" % vars(self))
 
+    @staticmethod
+    async def _read_stderr_tail(proc, limit: int = 4000) -> str:
+        """Best-effort read of a dead browser process's stderr for diagnostics.
+
+        Only called once ``proc.returncode`` is set, so the pipe is at EOF and the
+        read cannot block on a live writer; the timeout is belt-and-braces.
+        """
+        if proc is None or proc.stderr is None:
+            return ""
+        try:
+            data = await asyncio.wait_for(proc.stderr.read(), timeout=1.0)
+        except Exception:
+            return ""
+        text = data.decode("utf-8", errors="replace").strip()
+        if len(text) > limit:
+            text = "...%s" % text[-limit:]
+        return "\n".join("                    %s" % line for line in text.splitlines()[-25:])
+
     @property
     def websocket_url(self):
         return self.info.webSocketDebuggerUrl
@@ -437,18 +455,25 @@ class Browser:
         # CDP_CONNECT_TIMEOUT seconds instead, but stop early if the process
         # died so genuine launch failures still surface quickly.
         connect_deadline = time.monotonic() + self.CDP_CONNECT_TIMEOUT
+        exit_note = ""
         while True:
             try:
                 self.info = ContraDict(await self._http.get("version"), silent=True)
             except (Exception,):
                 proc = getattr(self, "_process", None)
                 if proc is not None and proc.returncode is not None:
-                    logger.debug(
-                        "browser process exited with code %s before CDP came up",
+                    exit_note = "browser process exited with code %s before CDP came up" % (
                         proc.returncode,
                     )
+                    tail = await self._read_stderr_tail(proc)
+                    if tail:
+                        exit_note += "\n                last stderr:\n%s" % tail
+                    logger.debug(exit_note)
                     break
                 if time.monotonic() >= connect_deadline:
+                    exit_note = "no CDP endpoint after %.0fs (process still running)" % (
+                        self.CDP_CONNECT_TIMEOUT,
+                    )
                     logger.debug("could not start", exc_info=True)
                     break
                 await asyncio.sleep(0.5)
@@ -463,9 +488,11 @@ class Browser:
                 Failed to connect to browser
                 ---------------------
                 One of the causes could be when you are running as root.
-                In that case you need to pass no_sandbox=True 
+                In that case you need to pass no_sandbox=True
+                %s
                 """
                 )
+                % exit_note
             )
 
         self.connection = Connection(self.info.webSocketDebuggerUrl, browser=self)
