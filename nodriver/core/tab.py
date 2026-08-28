@@ -327,26 +327,23 @@ class Tab(Connection):
                 for fc in frame_conns
             ]
             while futures:
-
                 futures_done, futures_pending = await asyncio.wait(
                     futures, return_when=asyncio.FIRST_COMPLETED
                 )
-
-                fd = futures_done.pop()
-                if not fd.exception():
-
-                    res = fd.result()
-                    if not res:
-
-                        futures = futures_pending
+                # always advance to the pending set, otherwise a frame lookup
+                # that raised (or returned nothing) is awaited again forever
+                futures = list(futures_pending)
+                for fd in futures_done:
+                    if fd.cancelled() or fd.exception():
                         continue
-                    else:
-
+                    res = fd.result()
+                    if res:
                         item = res
-                        futures = None
-                        [f.cancel() for f in futures_pending]
+                        for f in futures:
+                            f.cancel()
+                        futures = []
+                        break
 
-            # tasks = [asyncio.ensure_future(frame_con.find_element_by_text(text, best_match, return_enclosing_element)) for frame_con in frame_conns]
             if item:
                 break
 
