@@ -227,6 +227,33 @@ class Connection(metaclass=CantTouchThis):
             return True
         return bool(self.websocket.close_code)
 
+    @staticmethod
+    def _expand_event_types(
+        event_type_or_domain: Union[type, types.ModuleType, List[type]],
+    ) -> List[type]:
+        """
+        normalize an event type, a list of event types, or a cdp domain module
+        into a flat list of event classes
+        """
+        if not isinstance(event_type_or_domain, list):
+            event_type_or_domain = [event_type_or_domain]
+        event_types = []
+        for evt_dom in event_type_or_domain:
+            if isinstance(evt_dom, types.ModuleType):
+                for name, obj in inspect.getmembers_static(evt_dom):
+                    if name.isupper():
+                        continue
+                    if not name[0].isupper():
+                        continue
+                    if type(obj) != type:
+                        continue
+                    if inspect.isbuiltin(obj):
+                        continue
+                    event_types.append(obj)
+            else:
+                event_types.append(evt_dom)
+        return event_types
+
     def add_handler(
         self,
         event_type_or_domain: Union[type, types.ModuleType, List[type]],
@@ -248,6 +275,8 @@ class Connection(metaclass=CantTouchThis):
 
         the next time you make network traffic you will see your console print like crazy.
 
+        adding the same handler twice for the same event is a no-op.
+
         :param event_type_or_domain:
         :type event_type_or_domain:
         :param handler:
@@ -256,66 +285,46 @@ class Connection(metaclass=CantTouchThis):
         :return:
         :rtype:
         """
-
-        if not isinstance(event_type_or_domain, list):
-            event_type_or_domain = [event_type_or_domain]
-
-        for evt_dom in event_type_or_domain:
-            if isinstance(evt_dom, types.ModuleType):
-                for name, obj in inspect.getmembers_static(evt_dom):
-                    if name.isupper():
-                        continue
-                    if not name[0].isupper():
-                        continue
-                    if type(obj) != type:
-                        continue
-                    if inspect.isbuiltin(obj):
-                        continue
-                    self.handlers[obj].append(handler)
-                return
-            else:
-                self.handlers[evt_dom].append(handler)
+        for event_type in self._expand_event_types(event_type_or_domain):
+            if handler not in self.handlers[event_type]:
+                self.handlers[event_type].append(handler)
 
     def remove_handler(
         self,
         event_type_or_domain: Union[type, types.ModuleType, List[type]],
         handler: Union[Callable, Awaitable] = None,
-    ):
+    ) -> bool:
         """
         remove a handler for given event
+
+        when ``handler`` is given, only that callback is removed and other handlers
+        registered for the same event are left alone. when ``handler`` is omitted,
+        every handler for the given event(s) is removed.
+
         :param event_type_or_domain:
         :type event_type_or_domain:
         :param handler:
         :type handler:
+        :return: True when at least one handler was removed
+        :rtype: bool
         """
-        if handler:
-            for event, callbacks in self.handlers.items():
-                for cb in callbacks:
-                    if cb == self:
-                        self.handlers[event].remove(handler)
-
-        if not isinstance(event_type_or_domain, list):
-            event_type_or_domain = [event_type_or_domain]
-
-        for evt_dom in event_type_or_domain:
-            if isinstance(evt_dom, types.ModuleType):
-                for name, obj in inspect.getmembers_static(evt_dom):
-                    if name.isupper():
-                        continue
-                    if not name[0].isupper():
-                        continue
-                    if type(obj) != type:
-                        continue
-                    if inspect.isbuiltin(obj):
-                        continue
-                    try:
-                        del self.handlers[obj]
-                    except KeyError:
-                        # missing key is not that important here
-                        pass
-                return
-            else:
-                del self.handlers[evt_dom]
+        removed = False
+        for event_type in self._expand_event_types(event_type_or_domain):
+            callbacks = self.handlers.get(event_type)
+            if not callbacks:
+                continue
+            if handler is None:
+                self.handlers.pop(event_type, None)
+                removed = True
+                continue
+            try:
+                callbacks.remove(handler)
+                removed = True
+            except ValueError:
+                continue
+            if not callbacks:
+                self.handlers.pop(event_type, None)
+        return removed
 
     async def connect(self, **kw):
         """
@@ -467,7 +476,9 @@ class Connection(metaclass=CantTouchThis):
                             continue
                         if not len(callbacks):
                             continue
-                        for callback in callbacks:
+                        # iterate a snapshot so a callback may remove_handler()
+                        # itself (or others) without skipping the next callback
+                        for callback in list(callbacks):
                             try:
                                 if iscoroutinefunction(callback) or iscoroutine(
                                     callback
